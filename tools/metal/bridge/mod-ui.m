@@ -36,6 +36,8 @@ static uint32_t mod_ui_pressed;
 static os_unfair_lock mod_ui_draw_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLRenderPipelineState> mod_ui_pipeline;
 static id<MTLBuffer> mod_ui_vertices, mod_ui_indices;
+static id<MTLBuffer> mod_ui_size;
+static id<MTLResidencySet> mod_ui_residency;
 static NSData *mod_ui_commands;
 static NSMutableDictionary<NSNumber *, id<MTLTexture>> *mod_ui_textures;
 static float mod_ui_width, mod_ui_height;
@@ -188,6 +190,7 @@ static NTSTATUS mod_ui(void *pointer)
         if (!(f->flags & 1) && !f->texture_count) {
             mod_ui_visible = 0;
             mod_ui_vertices = nil; mod_ui_indices = nil; mod_ui_commands = nil;
+            mod_ui_size = nil; mod_ui_residency = nil;
             a->ok = 1;
             os_unfair_lock_unlock(&mod_ui_draw_lock);
             return 0;
@@ -216,8 +219,24 @@ static NTSTATUS mod_ui(void *pointer)
         id<MTLBuffer> indices = f->index_count ? [device newBufferWithBytes:f->indices
             length:f->index_count * sizeof(*f->indices) options:MTLResourceStorageModeShared] : nil;
         if ((f->vertex_count && !vertices) || (f->index_count && !indices)) SAY(a->error, "UI geometry allocation failed");
+        float size[2] = {input->width, input->height};
+        id<MTLBuffer> size_buffer = [device newBufferWithBytes:size length:sizeof size options:MTLResourceStorageModeShared];
+        NSError *error = nil;
+        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+        rd.initialCapacity = textures.count + 3;
+        id<MTLResidencySet> resident = [device newResidencySetWithDescriptor:rd error:&error];
+        if (!size_buffer || !resident) {
+            snprintf(a->error, sizeof a->error, "UI resource allocation failed: %s",
+                error.localizedDescription.UTF8String ?: "no size buffer or residency set");
+        }
         if (!a->error[0]) {
+            if (vertices) [resident addAllocation:vertices];
+            if (indices) [resident addAllocation:indices];
+            [resident addAllocation:size_buffer];
+            for (id<MTLTexture> texture in textures.allValues) [resident addAllocation:texture];
+            [resident commit];
             mod_ui_vertices = vertices; mod_ui_indices = indices; mod_ui_textures = textures;
+            mod_ui_size = size_buffer; mod_ui_residency = resident;
             mod_ui_commands = [NSData dataWithBytes:f->commands length:f->command_count * sizeof(*f->commands)];
             mod_ui_width = input->width; mod_ui_height = input->height;
             mod_ui_visible = (f->flags & 1) != 0; a->ok = 1;
@@ -225,6 +244,16 @@ static NTSTATUS mod_ui(void *pointer)
         os_unfair_lock_unlock(&mod_ui_draw_lock);
     }
     return 0;
+}
+
+static MTLScissorRect mod_ui_scissor(const struct mod_ui_command *c, NSUInteger width, NSUInteger height)
+{
+    double sx = width / (double)mod_ui_width, sy = height / (double)mod_ui_height;
+    NSUInteger x = (NSUInteger)fmax(0, fmin(width, floor(c->clip[0] * sx)));
+    NSUInteger y = (NSUInteger)fmax(0, fmin(height, floor(c->clip[1] * sy)));
+    NSUInteger r = (NSUInteger)fmax(0, fmin(width, ceil(c->clip[2] * sx)));
+    NSUInteger b = (NSUInteger)fmax(0, fmin(height, ceil(c->clip[3] * sy)));
+    return (MTLScissorRect){x, y, r > x ? r - x : 0, b > y ? b - y : 0};
 }
 
 static void draw_mod_ui(id<MTLRenderCommandEncoder> encoder, NSUInteger width, NSUInteger height)
@@ -240,13 +269,9 @@ static void draw_mod_ui(id<MTLRenderCommandEncoder> encoder, NSUInteger width, N
         const struct mod_ui_command *commands = mod_ui_commands.bytes;
         for (NSUInteger i = 0; i < mod_ui_commands.length / sizeof(*commands); ++i) {
             const struct mod_ui_command *c = &commands[i];
-            double sx = width / (double)mod_ui_width, sy = height / (double)mod_ui_height;
-            NSUInteger x = (NSUInteger)fmax(0, fmin(width, floor(c->clip[0] * sx)));
-            NSUInteger y = (NSUInteger)fmax(0, fmin(height, floor(c->clip[1] * sy)));
-            NSUInteger r = (NSUInteger)fmax(0, fmin(width, ceil(c->clip[2] * sx)));
-            NSUInteger b = (NSUInteger)fmax(0, fmin(height, ceil(c->clip[3] * sy)));
-            if (r <= x || b <= y) continue;
-            [encoder setScissorRect:(MTLScissorRect){x, y, r - x, b - y}];
+            MTLScissorRect clip = mod_ui_scissor(c, width, height);
+            if (!clip.width || !clip.height) continue;
+            [encoder setScissorRect:clip];
             [encoder setFragmentTexture:mod_ui_textures[@(c->texture)] atIndex:0];
             [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:c->count indexType:MTLIndexTypeUInt32
                 indexBuffer:mod_ui_indices indexBufferOffset:c->index_offset * sizeof(uint32_t)
@@ -256,3 +281,43 @@ static void draw_mod_ui(id<MTLRenderCommandEncoder> encoder, NSUInteger width, N
     }
     os_unfair_lock_unlock(&mod_ui_draw_lock);
 }
+
+#if WINMAC_HAVE_MTL4
+static void draw_mod_ui_mtl4(
+    id<MTL4CommandBuffer> commands, id<MTL4RenderCommandEncoder> encoder,
+    id<MTL4ArgumentTable> at_v, id<MTL4ArgumentTable> at_f,
+    NSUInteger width, NSUInteger height, NSMutableArray *retain) API_AVAILABLE(macos(26.0))
+{
+    os_unfair_lock_lock(&mod_ui_draw_lock);
+    if (mod_ui_visible && mod_ui_pipeline && mod_ui_vertices && mod_ui_indices && width && height) {
+        // Each submission's immutable resources must outlive both real and generated GPU frames.
+        [commands useResidencySet:mod_ui_residency];
+        [retain addObject:mod_ui_residency];
+        [retain addObject:mod_ui_vertices];
+        [retain addObject:mod_ui_indices];
+        [retain addObject:mod_ui_size];
+        [retain addObject:mod_ui_textures];
+        [encoder setViewport:(MTLViewport){0, 0, width, height, 0, 1}];
+        [encoder setRenderPipelineState:mod_ui_pipeline];
+        [encoder setCullMode:MTLCullModeNone];
+        [encoder setArgumentTable:at_v atStages:MTLRenderStageVertex];
+        [encoder setArgumentTable:at_f atStages:MTLRenderStageFragment];
+        [at_v setAddress:mod_ui_vertices.gpuAddress atIndex:0];
+        [at_v setAddress:mod_ui_size.gpuAddress atIndex:1];
+        const struct mod_ui_command *draws = mod_ui_commands.bytes;
+        for (NSUInteger i = 0; i < mod_ui_commands.length / sizeof(*draws); ++i) {
+            const struct mod_ui_command *c = &draws[i];
+            MTLScissorRect clip = mod_ui_scissor(c, width, height);
+            if (!clip.width || !clip.height) continue;
+            [encoder setScissorRect:clip];
+            [at_f setTexture:mod_ui_textures[@(c->texture)].gpuResourceID atIndex:0];
+            NSUInteger offset = c->index_offset * sizeof(uint32_t);
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:c->count indexType:MTLIndexTypeUInt32
+                indexBuffer:mod_ui_indices.gpuAddress + offset indexBufferLength:mod_ui_indices.length - offset
+                instanceCount:1 baseVertex:c->vertex_offset baseInstance:0];
+        }
+        [encoder setScissorRect:(MTLScissorRect){0, 0, width, height}];
+    }
+    os_unfair_lock_unlock(&mod_ui_draw_lock);
+}
+#endif

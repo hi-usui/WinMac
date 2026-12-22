@@ -48,9 +48,14 @@ Queue all gameplay work to the title's script thread. F10/View+Menu settings tak
 suspended flag. Capture opening and closing polls too; the existing release barrier prevents
 held controls reaching the game afterward. Cursor capture follows the open flag, not text focus.
 The renderer draws after the game and host overlays on both real and interpolated frames.
+Both the Metal 3 and Metal 4 presentation paths draw the UI. If a plugin accepts
+input but its menu is invisible while host settings still appear, rebuild the
+matched bridge with this support; the initial extension omitted the Metal 4
+draw calls. No key rebinding or shader-cache reset is needed.
 It follows the host's SDR/HDR output format and converts UI colors with the host's HDR paper white.
 New buffers/textures are immutable after submission; retained Metal command buffers preserve
-old resources until outstanding frames complete.
+old resources until outstanding frames complete. Metal 4 uses an immutable residency
+set for each UI submission and retains its resources until presentation feedback.
 
 ## Optional selective input capture
 
@@ -89,6 +94,10 @@ This is a single-provider API, not a general UI toolkit or a multi-plugin compos
 Validation: focused `mod_ui` Rust tests, existing GameInput and loader regressions, and
 `sh tools/macos/tests/mod-ui.sh [optional-exported-trainer-frame]` for actual Metal pixel checks,
 including offscreen HDR format and paper-white conversion even without an EDR display.
+On macOS 26 with a matching SDK, the pixel tests also compile both Metal 4
+presentation call sites and compare their output with Metal 3, including an optional
+exported plugin frame. This rendering fix applies to all Apple families; measured
+on Apple family 10 (M5 Pro) only, not a full gameplay validation on other chips.
 Set `WINMAC_TEST_BRIDGE` to a built x86_64 `winmac_metal.so` to also check initialization
 and the distinct HDR/UI calls through its real dispatch table.
 

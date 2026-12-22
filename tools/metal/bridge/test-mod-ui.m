@@ -20,6 +20,11 @@ static int mouse_captured;
 static _Atomic int mod_ui_capture;
 static void set_mouse_captured_main(int on) { mouse_captured = on; }
 static struct { void (*on_main_thread)(dispatch_block_t); } *macdrv;
+#if __has_include(<Metal/MTL4CommandBuffer.h>)
+#define WINMAC_HAVE_MTL4 1
+#else
+#define WINMAC_HAVE_MTL4 0
+#endif
 #include "hdr.h"
 #include "mod-ui.m"
 
@@ -31,6 +36,72 @@ static void submit(struct mod_ui_input *input, struct mod_ui_frame *frame)
 }
 
 static MTLPixelFormat test_format = MTLPixelFormatBGRA8Unorm;
+
+#if WINMAC_HAVE_MTL4
+static void render_mtl4(uint8_t *pixels, NSUInteger width, NSUInteger height, BOOL interpolated,
+    struct mod_ui_input *replacement_input, struct mod_ui_frame *replacement_frame)
+    API_AVAILABLE(macos(26.0))
+{
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:test_format
+        width:width height:height mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:td];
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+    ad.maxBufferBindCount = 2;
+    ad.maxTextureBindCount = 1;
+    NSError *error = nil;
+    id<MTL4ArgumentTable> at_v = [device newArgumentTableWithDescriptor:ad error:&error];
+    id<MTL4ArgumentTable> at_f = [device newArgumentTableWithDescriptor:ad error:&error];
+    assert(target && queue && allocator && cb && at_v && at_f && !error);
+    id<MTLResidencySet> resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+    assert(resident && !error);
+    [resident addAllocation:target];
+    [resident commit];
+    [cb beginCommandBufferWithAllocator:allocator];
+    [cb useResidencySet:resident];
+    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:pass];
+    NSMutableArray *retain = [NSMutableArray new];
+    // Compile the actual presentation call sites, so omitting either one fails the pixel checks.
+    if (interpolated) {
+        id<MTL4CommandBuffer> cb_i4 = cb;
+        id<MTL4RenderCommandEncoder> ienc = encoder;
+        id<MTLTexture> itarget = target;
+        NSMutableArray *disp_i_retain = retain;
+        (void)cb_i4; (void)ienc; (void)itarget; (void)disp_i_retain;
+        #include "mod-ui-interpolated.h"
+    } else {
+        id<MTL4CommandBuffer> cb_r4 = cb;
+        id<MTL4RenderCommandEncoder> renc = encoder;
+        NSMutableArray *real_retain = retain;
+        (void)cb_r4; (void)renc; (void)real_retain;
+        #include "mod-ui-real.h"
+    }
+    [encoder endEncoding];
+    [cb endCommandBuffer];
+    if (replacement_frame) submit(replacement_input, replacement_frame);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSError *gpu_error = nil;
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        (void)retain;
+        gpu_error = feedback.error;
+        dispatch_semaphore_signal(done);
+    }];
+    [queue commit:&cb count:1 options:options];
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
+    if (gpu_error) { fprintf(stderr, "%s\n", gpu_error.localizedDescription.UTF8String); abort(); }
+    [target getBytes:pixels bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+}
+#endif
 
 static void render(uint8_t *pixels, NSUInteger width, NSUInteger height)
 {
@@ -53,6 +124,22 @@ static void render(uint8_t *pixels, NSUInteger width, NSUInteger height)
     [cb waitUntilCompleted];
     assert(cb.status == MTLCommandBufferStatusCompleted);
     [target getBytes:pixels bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+#if WINMAC_HAVE_MTL4
+    if (@available(macOS 26.0, *)) {
+        size_t bytes = width * height * 4;
+        uint8_t *actual = malloc(bytes);
+        assert(actual);
+        for (unsigned interpolated = 0; interpolated < 2; ++interpolated) {
+            render_mtl4(actual, width, height, interpolated, NULL, NULL);
+            if (memcmp(pixels, actual, bytes)) {
+                fprintf(stderr, "Metal 4 %s frame differs from the Metal 3 UI pixels\n",
+                    interpolated ? "generated" : "real");
+                abort();
+            }
+        }
+        free(actual);
+    }
+#endif
 }
 
 int main(int argc, const char **argv)
@@ -86,6 +173,15 @@ int main(int argc, const char **argv)
         }
         device = MTLCreateSystemDefaultDevice();
         assert(device);
+#if WINMAC_HAVE_MTL4
+        if (@available(macOS 26.0, *)) {
+            puts("Checking Metal 4 real and generated presentation pixels against Metal 3");
+        } else {
+            puts("SKIP: Metal 4 pixel checks require macOS 26");
+        }
+#else
+        puts("SKIP: Metal 4 pixel checks require a macOS 26 SDK");
+#endif
         BOOL hdr_test = argc == 2 && !strcmp(argv[1], "--hdr");
         struct display_args display = {0};
         hdr_display(&display);
@@ -137,6 +233,20 @@ int main(int argc, const char **argv)
         render(pixels, 32, 32);
         center = (16 * 32 + 16) * 4;
         assert(abs(pixels[center + 2] - 128) <= 1 && pixels[(7 * 32 + 7) * 4 + 2] == 0);
+#if WINMAC_HAVE_MTL4
+        if (@available(macOS 26.0, *)) {
+            for (unsigned interpolated = 0; interpolated < 2; ++interpolated) {
+                white[3] = 255;
+                submit(&input, &frame);
+                white[3] = 0;
+                render_mtl4(pixels, 16, 16, interpolated, &input, &frame);
+                assert(abs(pixels[(8 * 16 + 8) * 4 + 2] - 128) <= 1);
+                render(pixels, 16, 16);
+                assert(pixels[(8 * 16 + 8) * 4 + 2] == 0);
+            }
+            puts("Metal 4 UI: texture and geometry replacement before GPU commit preserves in-flight frames");
+        }
+#endif
         white[3] = 0;
         submit(&input, &frame);
         render(pixels, 16, 16);
